@@ -1,0 +1,2 @@
+-keep class com.focuslearn.app.data.local.entity.** { *; }
+-keep class com.focuslearn.app.domain.model.** { *; }

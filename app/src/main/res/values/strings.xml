@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">FocusLearn</string>
+    <string name="focus_channel_name">Focus Mode Timer</string>
+    <string name="focus_channel_desc">Shows your active study focus countdown and lets you stop early.</string>
+</resources>
