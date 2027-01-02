@@ -1,5 +1,6 @@
 package com.focuslearn.app.ui.dashboard
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,34 +27,47 @@ import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Newspaper
 import androidx.compose.material.icons.filled.Quiz
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.focuslearn.app.BuildConfig
 import com.focuslearn.app.di.AppContainer
 import com.focuslearn.app.domain.model.DailyProgressPoint
 import com.focuslearn.app.domain.model.DashboardSummary
 import com.focuslearn.app.domain.model.ThemeMode
 import com.focuslearn.app.focus.FocusSessionService
+import com.focuslearn.app.updater.AppUpdateInfo
+import com.focuslearn.app.updater.AppUpdater
+import com.focuslearn.app.updater.UpdateCheckResult
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Composable
 fun DashboardScreen(
@@ -63,9 +77,23 @@ fun DashboardScreen(
     onNavigateAffairs: () -> Unit,
     onNavigateQuiz: () -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val summary by container.dashboardRepository.observeDashboard()
         .collectAsStateWithLifecycle(initialValue = DashboardSummary())
     val themeMode by container.preferences.themeMode.collectAsStateWithLifecycle()
+
+    var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+
+    // Quiet automatic check on launch for newer GitHub Releases
+    LaunchedEffect(Unit) {
+        val result = AppUpdater.checkForUpdate()
+        if (result is UpdateCheckResult.UpdateAvailable) {
+            availableUpdate = result.info
+        }
+    }
 
     var liveRemaining by remember { mutableLongStateOf(0L) }
     LaunchedEffect(summary.focusState.endAtMillis, summary.focusState.isActive) {
@@ -90,7 +118,7 @@ fun DashboardScreen(
                 Column {
                     Text("FocusLearn", style = MaterialTheme.typography.headlineLarge)
                     Text(
-                        "Self-study command center",
+                        "v${BuildConfig.VERSION_NAME} • Self-study command center",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -120,6 +148,38 @@ fun DashboardScreen(
                     }
                     IconButton(
                         onClick = {
+                            if (isCheckingUpdate) return@IconButton
+                            isCheckingUpdate = true
+                            scope.launch {
+                                val res = AppUpdater.checkForUpdate()
+                                isCheckingUpdate = false
+                                when (res) {
+                                    is UpdateCheckResult.UpdateAvailable -> {
+                                        availableUpdate = res.info
+                                        showUpdateDialog = true
+                                    }
+                                    is UpdateCheckResult.UpToDate -> {
+                                        Toast.makeText(context, "Already on latest version (v${res.currentVersion})", Toast.LENGTH_SHORT).show()
+                                    }
+                                    is UpdateCheckResult.Error -> {
+                                        Toast.makeText(context, "Update check failed: ${res.message}", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        }
+                    ) {
+                        if (isCheckingUpdate) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(
+                                Icons.Default.SystemUpdate,
+                                contentDescription = "Check for updates",
+                                tint = if (availableUpdate != null) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = {
                             val next = when (themeMode) {
                                 ThemeMode.LIGHT -> ThemeMode.DARK
                                 ThemeMode.DARK -> ThemeMode.LIGHT
@@ -132,6 +192,45 @@ fun DashboardScreen(
                             imageVector = if (themeMode == ThemeMode.DARK) Icons.Default.LightMode else Icons.Default.DarkMode,
                             contentDescription = "Toggle Theme"
                         )
+                    }
+                }
+            }
+        }
+
+        // In-App Update Available Banner
+        if (availableUpdate != null) {
+            item {
+                val info = availableUpdate!!
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showUpdateDialog = true }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.SystemUpdate,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "New Update Available: v${info.versionName}",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Text(
+                                "Tap to download & install directly from GitHub.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                            )
+                        }
                     }
                 }
             }
@@ -271,6 +370,40 @@ fun DashboardScreen(
         item {
             WeeklyProgressCard(points = summary.weeklyProgress)
         }
+    }
+
+    if (showUpdateDialog && availableUpdate != null) {
+        val info = availableUpdate!!
+        AlertDialog(
+            onDismissRequest = { showUpdateDialog = false },
+            title = { Text("Update FocusLearn to v${info.versionName}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Current version: v${BuildConfig.VERSION_NAME}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        info.releaseNotes,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showUpdateDialog = false
+                    AppUpdater.downloadAndInstall(context, info)
+                }) {
+                    Text("Download & Install")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUpdateDialog = false }) {
+                    Text("Later")
+                }
+            }
+        )
     }
 }
 

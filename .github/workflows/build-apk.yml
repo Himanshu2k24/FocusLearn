@@ -7,6 +7,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -38,11 +41,26 @@ jobs:
         run: gradle testDebugUnitTest --stacktrace
 
       - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+        run: gradle assembleDebug -PappVersionCode=${{ github.run_number }} -PappVersionName=1.0.${{ github.run_number }} --stacktrace
 
-      - name: Upload FocusLearn Debug APK
+      - name: Rename APK for direct download
+        run: cp app/build/outputs/apk/debug/app-debug.apk FocusLearn-latest.apk
+
+      - name: Upload FocusLearn Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: FocusLearn-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: FocusLearn-latest.apk
           retention-days: 30
+
+      - name: Publish GitHub Release (for In-App Auto Update)
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          NOTES=$(git log -1 --pretty=%B)
+          gh release create "$TAG" FocusLearn-latest.apk \
+            --title "FocusLearn $TAG" \
+            --notes "$NOTES" \
+            --latest
