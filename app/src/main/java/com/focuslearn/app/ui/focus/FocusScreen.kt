@@ -9,11 +9,9 @@ import android.provider.ContactsContract
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -74,7 +73,6 @@ import com.focuslearn.app.focus.FocusSessionService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FocusScreen(container: AppContainer) {
     val context = LocalContext.current
@@ -90,15 +88,18 @@ fun FocusScreen(container: AppContainer) {
     var showManualContactDialog by remember { mutableStateOf(false) }
     var remainingMillis by remember { mutableLongStateOf(0L) }
 
-    // Refresh permission state & live countdown
-    LaunchedEffect(activeSession) {
+    // Refresh permission state & live countdown safely
+    LaunchedEffect(activeSession?.id) {
         while (true) {
-            hasDndAccess = container.dndController.hasNotificationPolicyAccess()
-            val endAt = activeSession?.scheduledEndAt ?: 0L
-            remainingMillis = (endAt - System.currentTimeMillis()).coerceAtLeast(0L)
-            if (activeSession != null && remainingMillis <= 0L) {
-                container.dndController.restorePreviousDnd()
-                container.focusRepository.endSession(activeSession!!.id, completed = true)
+            runCatching {
+                hasDndAccess = container.dndController.hasNotificationPolicyAccess()
+                val session = activeSession
+                val endAt = session?.scheduledEndAt ?: 0L
+                remainingMillis = (endAt - System.currentTimeMillis()).coerceAtLeast(0L)
+                if (session != null && remainingMillis <= 0L) {
+                    container.dndController.restorePreviousDnd()
+                    container.focusRepository.endSession(session.id, completed = true)
+                }
             }
             delay(1000L)
         }
@@ -260,11 +261,13 @@ fun FocusScreen(container: AppContainer) {
 
                     Spacer(Modifier.height(16.dp))
 
-                    AnimatedVisibility(visible = !isSessionActive) {
+                    if (!isSessionActive) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 listOf(30 to "30 min", 60 to "1 hr", 120 to "2 hr", 240 to "4 hr").forEach { (mins, label) ->
                                     FilterChip(
@@ -306,7 +309,7 @@ fun FocusScreen(container: AppContainer) {
                                             snapshot = snapshot
                                         )
                                         if (enabled) {
-                                            FocusSessionService.start(context, session.id, session.scheduledEndAt)
+                                            runCatching { FocusSessionService.start(context, session.id, session.scheduledEndAt) }
                                             Toast.makeText(context, "Focus Mode started for $selectedMinutes min", Toast.LENGTH_SHORT).show()
                                         } else {
                                             container.focusRepository.endSession(session.id, completed = false)
@@ -321,13 +324,11 @@ fun FocusScreen(container: AppContainer) {
                                 Text("Start Focus Session")
                             }
                         }
-                    }
-
-                    AnimatedVisibility(visible = isSessionActive) {
+                    } else {
                         Button(
                             onClick = {
                                 val id = activeSession?.id ?: -1L
-                                FocusSessionService.stop(context, id)
+                                runCatching { FocusSessionService.stop(context, id) }
                                 container.dndController.restorePreviousDnd()
                                 scope.launch {
                                     if (id > 0L) container.focusRepository.endSession(id, completed = false)

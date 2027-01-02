@@ -9,27 +9,29 @@ import com.focuslearn.app.data.prefs.FocusPreferences
 
 /**
  * Manages Do Not Disturb (DND) strictly via Android's official NotificationManager APIs.
- *
- * No unauthorized call interception or CALL_LOG access is used.
- * During Focus Mode, Priority-Only DND allows ONLY starred contacts' calls (plus alarms)
- * and restores the user's exact prior interruption filter and NotificationPolicy afterwards.
+ * Every system call is safely guarded for Android 15 / Motorola Hello UI compatibility.
  */
 class FocusDndController(
     private val context: Context,
     private val prefs: FocusPreferences
 ) {
-    private val notificationManager: NotificationManager =
-        context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    private val notificationManager: NotificationManager? =
+        runCatching { context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager }
+            .getOrNull()
 
     fun hasNotificationPolicyAccess(): Boolean {
-        return notificationManager.isNotificationPolicyAccessGranted
+        return runCatching {
+            notificationManager?.isNotificationPolicyAccessGranted == true
+        }.getOrDefault(false)
     }
 
     fun openNotificationPolicySettings() {
-        val intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching {
+            val intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
         }
-        context.startActivity(intent)
     }
 
     data class PreviousDndSnapshot(
@@ -40,21 +42,31 @@ class FocusDndController(
     )
 
     fun captureCurrentState(): PreviousDndSnapshot {
-        val currentFilter = if (hasNotificationPolicyAccess()) {
-            notificationManager.currentInterruptionFilter
-        } else {
-            NotificationManager.INTERRUPTION_FILTER_ALL
-        }
-        val currentPolicy = if (hasNotificationPolicyAccess()) {
-            notificationManager.notificationPolicy
-        } else {
-            null
-        }
+        val currentFilter = runCatching {
+            if (hasNotificationPolicyAccess()) {
+                notificationManager?.currentInterruptionFilter
+                    ?: NotificationManager.INTERRUPTION_FILTER_ALL
+            } else {
+                NotificationManager.INTERRUPTION_FILTER_ALL
+            }
+        }.getOrDefault(NotificationManager.INTERRUPTION_FILTER_ALL)
+
+        val currentPolicy = runCatching {
+            if (hasNotificationPolicyAccess()) {
+                notificationManager?.notificationPolicy
+            } else {
+                null
+            }
+        }.getOrNull()
+
         return PreviousDndSnapshot(
             interruptionFilter = currentFilter,
-            priorityCategories = currentPolicy?.priorityCategories ?: NotificationManager.Policy.PRIORITY_CATEGORY_ALARMS,
-            callSenders = currentPolicy?.priorityCallSenders ?: NotificationManager.Policy.PRIORITY_SENDERS_ANY,
-            messageSenders = currentPolicy?.priorityMessageSenders ?: NotificationManager.Policy.PRIORITY_SENDERS_ANY
+            priorityCategories = currentPolicy?.priorityCategories
+                ?: NotificationManager.Policy.PRIORITY_CATEGORY_ALARMS,
+            callSenders = currentPolicy?.priorityCallSenders
+                ?: NotificationManager.Policy.PRIORITY_SENDERS_ANY,
+            messageSenders = currentPolicy?.priorityMessageSenders
+                ?: NotificationManager.Policy.PRIORITY_SENDERS_ANY
         )
     }
 
@@ -63,6 +75,7 @@ class FocusDndController(
         endAtMillis: Long,
         snapshot: PreviousDndSnapshot
     ): Boolean {
+        val manager = notificationManager ?: return false
         if (!hasNotificationPolicyAccess()) return false
 
         prefs.savePreviousDndState(
@@ -82,13 +95,14 @@ class FocusDndController(
         )
 
         return runCatching {
-            notificationManager.setNotificationPolicy(focusPolicy)
-            notificationManager.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
+            manager.setNotificationPolicy(focusPolicy)
+            manager.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
             true
         }.getOrDefault(false)
     }
 
     fun restorePreviousDnd(): Boolean {
+        val manager = notificationManager ?: return false
         if (!hasNotificationPolicyAccess()) return false
         val backup = prefs.getDndBackup() ?: return false
 
@@ -98,8 +112,8 @@ class FocusDndController(
                 backup.callSenders,
                 backup.messageSenders
             )
-            notificationManager.setNotificationPolicy(restoredPolicy)
-            notificationManager.setInterruptionFilter(backup.interruptionFilter)
+            manager.setNotificationPolicy(restoredPolicy)
+            manager.setInterruptionFilter(backup.interruptionFilter)
             prefs.clearDndBackup()
             true
         }.getOrDefault(false)
@@ -107,17 +121,21 @@ class FocusDndController(
 
     fun currentInterruptionFilterLabel(): String {
         if (!hasNotificationPolicyAccess()) return "Access Needed"
-        return when (notificationManager.currentInterruptionFilter) {
-            NotificationManager.INTERRUPTION_FILTER_ALL -> "All Allowed (Normal)"
-            NotificationManager.INTERRUPTION_FILTER_PRIORITY -> "Priority Only (Focus DND)"
-            NotificationManager.INTERRUPTION_FILTER_NONE -> "Total Silence"
-            NotificationManager.INTERRUPTION_FILTER_ALARMS -> "Alarms Only"
-            else -> "Unknown"
-        }
+        return runCatching {
+            when (notificationManager?.currentInterruptionFilter) {
+                NotificationManager.INTERRUPTION_FILTER_ALL -> "All Allowed (Normal)"
+                NotificationManager.INTERRUPTION_FILTER_PRIORITY -> "Priority Only (Focus DND)"
+                NotificationManager.INTERRUPTION_FILTER_NONE -> "Total Silence"
+                NotificationManager.INTERRUPTION_FILTER_ALARMS -> "Alarms Only"
+                else -> "Normal"
+            }
+        }.getOrDefault("Normal")
     }
 
     fun supportsExactAlarms(): Boolean {
-        return Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-            (context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager).canScheduleExactAlarms()
+        return runCatching {
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                (context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager).canScheduleExactAlarms()
+        }.getOrDefault(false)
     }
 }

@@ -1,5 +1,6 @@
 package com.focuslearn.app.data.remote
 
+import android.text.Html
 import android.util.Xml
 import com.focuslearn.app.BuildConfig
 import com.focuslearn.app.data.local.entity.CurrentAffairsEntity
@@ -17,10 +18,14 @@ import java.time.LocalDate
 
 /**
  * Fetches verified current affairs from:
- *   1. Configured JSON backend URL (Firebase Hosting / Cloud Functions / GitHub Actions pipeline)
- *      which produces grounded English+Hindi summaries, key facts, and MCQs from verified sources.
- *   2. Safe fallback: Official Press Information Bureau (PIB) RSS XML feed (headline + link + date only;
- *      never fabricates facts or AI summaries client-side).
+ *   1. Configured JSON backend URL (BuildConfig.CURRENT_AFFAIRS_API_URL), if provided.
+ *   2. Multi-source official/reputable Indian RSS fallback chain:
+ *      - The Hindu (National RSS)
+ *      - Indian Express (India RSS)
+ *      - PIB Official Press Releases RSS
+ *      - RBI Official Press Releases RSS
+ *
+ * Sanitizes BOM, HTML error pages, and malformed XML so refresh never crashes with "unexpected token".
  */
 class CurrentAffairsRemote {
 
@@ -28,6 +33,18 @@ class CurrentAffairsRemote {
         val items: List<CurrentAffairsEntity>,
         val sourceDescription: String,
         val errorMessage: String? = null
+    )
+
+    private data class RssSource(
+        val name: String,
+        val url: String
+    )
+
+    private val rssSources = listOf(
+        RssSource("The Hindu (National)", "https://www.thehindu.com/news/national/feeder/default.rss"),
+        RssSource("Indian Express (India)", "https://indianexpress.com/section/india/feed/"),
+        RssSource("PIB (Official)", "https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3"),
+        RssSource("RBI (Official)", "https://www.rbi.org.in/pressreleases_rss.xml")
     )
 
     suspend fun fetchDailyAffairs(): FetchResult = withContext(Dispatchers.IO) {
@@ -41,26 +58,39 @@ class CurrentAffairsRemote {
                 }
         }
 
-        // Fallback to official PIB RSS feed (India Government Press Release)
-        runCatching { fetchPibRss() }
-            .onSuccess { list ->
-                if (list.isNotEmpty()) {
-                    return@withContext FetchResult(list, "PIB Official RSS Feed")
-                }
-            }
-            .onFailure { ex ->
-                return@withContext FetchResult(
-                    items = emptyList(),
-                    sourceDescription = "Offline Cache",
-                    errorMessage = ex.localizedMessage ?: "Network unavailable"
-                )
-            }
+        val combinedItems = mutableListOf<CurrentAffairsEntity>()
+        val succeededSources = mutableListOf<String>()
+        var lastError: String? = null
 
-        FetchResult(emptyList(), "Offline Cache", "No new items available right now.")
+        for (source in rssSources) {
+            if (combinedItems.size >= 10) break
+            val parsed = runCatching { fetchRssFeed(source, limit = 6) }
+            parsed.onSuccess { items ->
+                if (items.isNotEmpty()) {
+                    combinedItems.addAll(items)
+                    succeededSources.add(source.name)
+                }
+            }.onFailure { ex ->
+                lastError = "${source.name}: ${ex.message ?: "Parse/network error"}"
+            }
+        }
+
+        if (combinedItems.isNotEmpty()) {
+            FetchResult(
+                items = combinedItems.take(10),
+                sourceDescription = succeededSources.joinToString(" + ")
+            )
+        } else {
+            FetchResult(
+                items = emptyList(),
+                sourceDescription = "Offline Cache",
+                errorMessage = lastError ?: "Could not reach news feeds. Check internet and try again."
+            )
+        }
     }
 
     private fun fetchFromJsonBackend(urlString: String): List<CurrentAffairsEntity> {
-        val body = httpGet(urlString)
+        val body = httpGet(urlString).trimStart('\uFEFF').trim()
         val root = JSONObject(body)
         val array: JSONArray = root.optJSONArray("items") ?: JSONArray()
         val now = System.currentTimeMillis()
@@ -105,9 +135,24 @@ class CurrentAffairsRemote {
         return results
     }
 
-    private fun fetchPibRss(): List<CurrentAffairsEntity> {
-        val xml = httpGet("https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3")
+    private fun fetchRssFeed(source: RssSource, limit: Int): List<CurrentAffairsEntity> {
+        val raw = httpGet(source.url)
+        val cleaned = raw
+            .replace("\uFEFF", "")
+            .trim()
+
+        // Guard against HTML challenge / error pages returning "unexpected token"
+        val xmlStartIndex = cleaned.indexOf("<rss").takeIf { it >= 0 }
+            ?: cleaned.indexOf("<?xml").takeIf { it >= 0 }
+            ?: throw IllegalStateException("Feed did not return valid RSS XML")
+
+        val xml = cleaned.substring(xmlStartIndex)
+        if (!xml.contains("<item", ignoreCase = true)) {
+            return emptyList()
+        }
+
         val parser = Xml.newPullParser()
+        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
         parser.setInput(StringReader(xml))
 
         val items = mutableListOf<CurrentAffairsEntity>()
@@ -121,69 +166,89 @@ class CurrentAffairsRemote {
         var pubDate = ""
 
         var eventType = parser.eventType
-        while (eventType != XmlPullParser.END_DOCUMENT && items.size < 10) {
+        while (eventType != XmlPullParser.END_DOCUMENT && items.size < limit) {
             when (eventType) {
-                XmlPullParser.START_TAG -> when (parser.name.lowercase()) {
-                    "item" -> {
-                        insideItem = true
-                        title = ""
-                        link = ""
-                        description = ""
-                        pubDate = ""
+                XmlPullParser.START_TAG -> {
+                    val tag = parser.name?.lowercase().orEmpty()
+                    when (tag) {
+                        "item" -> {
+                            insideItem = true
+                            title = ""
+                            link = ""
+                            description = ""
+                            pubDate = ""
+                        }
+                        "title" -> if (insideItem) title = safeText(parser)
+                        "link" -> if (insideItem) link = safeText(parser)
+                        "description" -> if (insideItem) description = cleanHtml(safeText(parser))
+                        "pubdate" -> if (insideItem) pubDate = safeText(parser)
                     }
-                    "title" -> if (insideItem) title = parser.nextText().trim()
-                    "link" -> if (insideItem) link = parser.nextText().trim()
-                    "description" -> if (insideItem) description = parser.nextText().replace(Regex("<[^>]*>"), "").trim()
-                    "pubdate" -> if (insideItem) pubDate = parser.nextText().trim()
                 }
-                XmlPullParser.END_TAG -> if (parser.name.equals("item", ignoreCase = true) && insideItem) {
-                    insideItem = false
-                    if (title.isNotEmpty() && link.isNotEmpty()) {
-                        val summary = if (description.isNotBlank()) description else title
-                        val category = classifyCategory(title)
-                        items.add(
-                            CurrentAffairsEntity(
-                                dedupeHash = SeedData.hashKey("$title|$link"),
-                                title = title,
-                                category = category.name,
-                                examTags = "SSC CGL|SSC CHSL|Railway|Banking|Bihar Govt",
-                                summaryEn = summary,
-                                summaryHi = "हिंदी सारांश के लिए सत्यापित बैकएंड API कनेक्ट करें; मूल आधिकारिक विज्ञप्ति नीचे लिंक पर उपलब्ध है।",
-                                keyFacts = "• Source: Press Information Bureau (Govt. of India)\n• Published: ${pubDate.ifBlank { today }}\n• Read full verified release via the source link below.",
-                                mcqQuestion = "Which official source published the release titled \"$title\"?",
-                                mcqOptions = "Press Information Bureau (PIB)|Private Blog|Unverified Forum|Anonymous Feed",
-                                mcqCorrectIndex = 0,
-                                mcqExplanation = "This release was fetched directly from the official Press Information Bureau (PIB) RSS feed.",
-                                sourceName = "PIB (Official)",
-                                sourceUrl = link,
-                                publishedDate = today,
-                                updatedAt = now
+                XmlPullParser.END_TAG -> {
+                    if (parser.name.equals("item", ignoreCase = true) && insideItem) {
+                        insideItem = false
+                        val cleanTitle = cleanHtml(title)
+                        val cleanLink = link.trim()
+                        if (cleanTitle.isNotEmpty() && cleanLink.startsWith("http")) {
+                            val summary = description.ifBlank { cleanTitle }
+                            val category = classifyCategory(cleanTitle)
+                            items.add(
+                                CurrentAffairsEntity(
+                                    dedupeHash = SeedData.hashKey("$cleanTitle|$cleanLink"),
+                                    title = cleanTitle,
+                                    category = category.name,
+                                    examTags = "SSC CGL|SSC CHSL|Railway|Banking|Bihar Govt",
+                                    summaryEn = summary,
+                                    summaryHi = "हिंदी सारांश के लिए सत्यापित बैकएंड API जोड़ें; पूर्ण मूल समाचार नीचे स्रोत लिंक पर पढ़ें।",
+                                    keyFacts = "• Source: ${source.name}\n• Published: ${pubDate.ifBlank { today }}\n• Tap the source link below to read the full verified article.",
+                                    mcqQuestion = "Which news source reported: \"$cleanTitle\"?",
+                                    mcqOptions = "${source.name}|Unverified Blog|Private Forum|Unknown Feed",
+                                    mcqCorrectIndex = 0,
+                                    mcqExplanation = "Fetched directly from ${source.name} RSS feed.",
+                                    sourceName = source.name,
+                                    sourceUrl = cleanLink,
+                                    publishedDate = today,
+                                    updatedAt = now
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
-            eventType = parser.next()
+            eventType = runCatching { parser.next() }.getOrDefault(XmlPullParser.END_DOCUMENT)
         }
         return items
+    }
+
+    private fun safeText(parser: XmlPullParser): String {
+        return runCatching { parser.nextText().trim() }.getOrDefault("")
+    }
+
+    private fun cleanHtml(input: String): String {
+        val noTags = input.replace(Regex("<[^>]*>"), " ")
+        return runCatching {
+            Html.fromHtml(noTags, Html.FROM_HTML_MODE_LEGACY).toString()
+        }.getOrDefault(noTags)
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     private fun classifyCategory(title: String): AffairsCategory {
         val t = title.lowercase()
         return when {
-            listOf("isro", "drdo", "space", "ai", "cyber", "satellite", "research", "science").any { it in t } ->
+            listOf("isro", "drdo", "space", "ai", "cyber", "satellite", "research", "science", "tech").any { it in t } ->
                 AffairsCategory.SCIENCE_TECH
-            listOf("rbi", "gdp", "bank", "economy", "export", "tax", "gst", "budget", "finance", "inflation").any { it in t } ->
+            listOf("rbi", "gdp", "bank", "economy", "export", "tax", "gst", "budget", "finance", "inflation", "rupee").any { it in t } ->
                 AffairsCategory.ECONOMY
-            listOf("yojana", "scheme", "mission", "pradhan mantri", "pm-", "cabinet approves").any { it in t } ->
+            listOf("yojana", "scheme", "mission", "pradhan mantri", "pm-", "cabinet approves", "bill", "act").any { it in t } ->
                 AffairsCategory.GOVT_SCHEMES
-            listOf("sport", "cricket", "olympic", "hockey", "medal", "championship", "athlete").any { it in t } ->
+            listOf("sport", "cricket", "olympic", "hockey", "medal", "championship", "athlete", "match", "test").any { it in t } ->
                 AffairsCategory.SPORTS
-            listOf("award", "padma", "prize", "honour", "honor", "ratna").any { it in t } ->
+            listOf("award", "padma", "prize", "honour", "honor", "ratna", "nobel").any { it in t } ->
                 AffairsCategory.AWARDS
-            listOf("appoint", "takes charge", "ceo", "director general", "governor", "chairman").any { it in t } ->
+            listOf("appoint", "takes charge", "ceo", "director general", "governor", "chairman", "chief justice").any { it in t } ->
                 AffairsCategory.APPOINTMENTS
-            listOf("un", "bilateral", "summit", "treaty", "embassy", "foreign", "international", "global").any { it in t } ->
+            listOf("un", "bilateral", "summit", "treaty", "embassy", "foreign", "international", "global", "us ", "china", "russia").any { it in t } ->
                 AffairsCategory.INTERNATIONAL
             else -> AffairsCategory.NATIONAL
         }
@@ -192,15 +257,16 @@ class CurrentAffairsRemote {
     private fun httpGet(urlString: String): String {
         val connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 8000
-            readTimeout = 8000
-            setRequestProperty("Accept", "application/json, application/xml, text/xml")
-            setRequestProperty("User-Agent", "FocusLearn-Android/1.0")
+            instanceFollowRedirects = true
+            connectTimeout = 10000
+            readTimeout = 10000
+            setRequestProperty("Accept", "application/rss+xml, application/xml, text/xml, application/json;q=0.9, */*;q=0.8")
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15) FocusLearn/1.0")
         }
         return try {
             val code = connection.responseCode
             if (code in 200..299) {
-                connection.inputStream.bufferedReader().use { it.readText() }
+                connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             } else {
                 throw IllegalStateException("HTTP $code")
             }
