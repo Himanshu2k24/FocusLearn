@@ -34,3 +34,7 @@ captures/
 # Keystore files
 *.jks
 *.keystore
+
+# Local lecture PDFs (processed into Kotlin data; keep repo small)
+Polity/
+*.pdf

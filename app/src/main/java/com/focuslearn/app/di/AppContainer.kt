@@ -3,6 +3,7 @@ package com.focuslearn.app.di
 import android.content.Context
 import com.focuslearn.app.data.local.FocusLearnDatabase
 import com.focuslearn.app.data.prefs.FocusPreferences
+import com.focuslearn.app.data.prefs.GkProgressStore
 import com.focuslearn.app.data.remote.CurrentAffairsRemote
 import com.focuslearn.app.data.repository.CurrentAffairsRepository
 import com.focuslearn.app.data.repository.DashboardRepository
@@ -14,6 +15,7 @@ class AppContainer(context: Context) {
     private val appContext = context.applicationContext
     val database: FocusLearnDatabase = FocusLearnDatabase.getInstance(appContext)
     val preferences: FocusPreferences = FocusPreferences(appContext)
+    val gkProgressStore: GkProgressStore = GkProgressStore(appContext)
     val dndController: FocusDndController = FocusDndController(appContext, preferences)
     private val affairsRemote: CurrentAffairsRemote = CurrentAffairsRemote()
 

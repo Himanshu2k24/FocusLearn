@@ -2,6 +2,7 @@ package com.focuslearn.app.ui.navigation
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MenuBook
@@ -16,14 +17,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import com.focuslearn.app.di.AppContainer
 import com.focuslearn.app.ui.affairs.AffairsScreen
 import com.focuslearn.app.ui.dashboard.DashboardScreen
 import com.focuslearn.app.ui.focus.FocusScreen
+import com.focuslearn.app.ui.gk.GkChapterScreen
+import com.focuslearn.app.ui.gk.GkHomeScreen
 import com.focuslearn.app.ui.vocab.VocabQuizScreen
 import com.focuslearn.app.ui.vocab.VocabScreen
 
@@ -31,11 +36,15 @@ sealed class Route(val route: String, val label: String, val icon: ImageVector) 
     data object Dashboard : Route("dashboard", "Home", Icons.Default.Home)
     data object Focus : Route("focus", "Focus", Icons.Default.DoNotDisturbOn)
     data object Vocab : Route("vocab", "Vocab", Icons.Default.MenuBook)
+    data object Gk : Route("gk", "GK/GS", Icons.Default.AutoStories)
     data object Affairs : Route("affairs", "Affairs", Icons.Default.Newspaper)
     data object VocabQuiz : Route("vocab_quiz", "Quiz", Icons.Default.MenuBook)
+    data object GkChapter : Route("gk_chapter/{chapterId}/{initialTab}", "Chapter", Icons.Default.AutoStories) {
+        fun createRoute(chapterId: String, initialTab: Int) = "gk_chapter/$chapterId/$initialTab"
+    }
 
     companion object {
-        val bottomItems = listOf(Dashboard, Focus, Vocab, Affairs)
+        val bottomItems = listOf(Dashboard, Focus, Vocab, Gk, Affairs)
     }
 }
 
@@ -97,6 +106,30 @@ fun FocusLearnNavHost(container: AppContainer) {
             }
             composable(Route.Affairs.route) {
                 AffairsScreen(container = container)
+            }
+            composable(Route.Gk.route) {
+                GkHomeScreen(
+                    container = container,
+                    onOpenChapter = { chapterId, tabIndex ->
+                        navController.navigate(Route.GkChapter.createRoute(chapterId, tabIndex))
+                    }
+                )
+            }
+            composable(
+                route = Route.GkChapter.route,
+                arguments = listOf(
+                    navArgument("chapterId") { type = NavType.StringType },
+                    navArgument("initialTab") { type = NavType.IntType }
+                )
+            ) { entry ->
+                val chapterId = entry.arguments?.getString("chapterId") ?: "polity_lec1"
+                val initialTab = entry.arguments?.getInt("initialTab") ?: 0
+                GkChapterScreen(
+                    container = container,
+                    chapterId = chapterId,
+                    initialTab = initialTab,
+                    onBack = { navController.popBackStack() }
+                )
             }
             composable(Route.VocabQuiz.route) {
                 VocabQuizScreen(
